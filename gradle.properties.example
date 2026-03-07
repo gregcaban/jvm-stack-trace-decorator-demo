@@ -1,0 +1,2 @@
+# Point this to your custom OpenJDK build with the decorating context feature
+org.gradle.java.installations.paths=/path/to/custom-jdk
