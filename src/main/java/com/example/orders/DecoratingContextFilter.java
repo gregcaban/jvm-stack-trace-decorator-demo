@@ -29,6 +29,7 @@ public class DecoratingContextFilter implements Filter {
         return CURRENT_TRACE_ID.get();
     }
 
+    @DecorateStackTrace(properties = {"layer", "filter", "component", "http"})
     @Override
     public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
             throws IOException, ServletException {
@@ -38,11 +39,19 @@ public class DecoratingContextFilter implements Filter {
         CURRENT_TRACE_ID.set(traceId);
 
         // Root span — the servlet filter
+        // AOP can't intercept servlet filter calls, so we push manually.
+        // The @DecorateStackTrace annotation's static properties are read below.
         Map<String, String> metadata = new LinkedHashMap<>();
         metadata.put("trace", traceId);
         metadata.put("span", randomHex(8));
         metadata.put("service", "order-svc");
         metadata.put("op", req.getMethod() + " " + req.getRequestURI());
+
+        // Merge static properties from the annotation
+        String[] props = DO_FILTER_METHOD.getAnnotation(DecorateStackTrace.class).properties();
+        for (int i = 0; i + 1 < props.length; i += 2) {
+            metadata.put(props[i], props[i + 1]);
+        }
 
         Thread.currentThread().pushDecoratingContext(
                 new StackTraceDecoratingContext(DO_FILTER_METHOD, metadata));
