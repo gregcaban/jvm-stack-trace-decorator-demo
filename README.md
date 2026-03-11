@@ -4,16 +4,27 @@ A Spring Boot application demonstrating a custom OpenJDK feature that annotates 
 
 ## What it looks like
 
+Imagine you could annotate your web service handler method like this 
+
+```java
+@DecorateStackTrace(value = "getOrder", properties = {"layer", "controller", "component", "orders"})
+@GetMapping(value = "/orders/{id}", produces = MediaType.TEXT_PLAIN_VALUE)
+public String getOrder(@PathVariable long id)
+
+```
+
+and then have your JVM StackTrace decorated with this metadata for each matching frame, including your OTEL traceID and spanID if present: 
 ```
 $ curl http://localhost:8080/debug/thread-dump
 
-java.lang.Exception: Stack trace snapshot
-    at com.example.orders.DebugController.threadDump(DebugController.java:41)
-        [trace=a1b2c3... span=d4e5f6... op=threadDump layer=controller component=debug]
-    at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:104)
-    at java.base/java.lang.reflect.Method.invoke(Method.java:565)
-    at org.springframework.aop.framework.ReflectiveMethodInvocation.proceed(ReflectiveMethodInvocation.java:163)
-    at com.example.orders.DecorateStackTraceInterceptor.traceMethod(DecorateStackTraceInterceptor.java:44)
+curl  http://localhost:8080/debug/orders/9090
+  com.example.orders.OrderNotFoundException: Order not found: 9090
+      at com.example.orders.DebugController.getOrder(DebugController.java:33) [trace=7e6cd1283f769a037fa424f003115968 span=80824c807fee5570 op=getOrder
+  layer=controller component=orders]
+      at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:104)
+      at java.base/java.lang.reflect.Method.invoke(Method.java:565)
+      at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:104)
+      at java.base/java.lang.reflect.Method.invoke(Method.java:565)
     ...
     at com.example.orders.DecoratingContextFilter.doFilter(DecoratingContextFilter.java:60)
         [trace=a1b2c3... span=7f8a9b... service=order-svc op=GET /debug/thread-dump layer=filter component=http]
@@ -94,6 +105,14 @@ curl -X POST http://localhost:8080/debug/orders \
 
 # Trigger a not-found error
 curl http://localhost:8080/debug/orders/999
+
+# Virtual thread — context survives yield points and carrier migration
+curl http://localhost:8080/debug/vthread-dump
+
+# Virtual thread fan-out — the scenario that breaks OTEL
+# Fans out item enrichment across 3 virtual threads; one fails with
+# a decorated stack trace showing trace ID, span, item, and thread name
+curl http://localhost:8080/debug/vthread-fanout
 ```
 
 ### Normal REST API (no stack traces in output)

@@ -295,3 +295,184 @@ The demo creates two spans per request, sharing the same trace ID:
 2. **Controller span** — pushed by the AOP interceptor for `@DecorateStackTrace`-annotated controller methods. Contains the same trace ID (read from a `ThreadLocal`), a new span ID, the operation name, and annotation properties.
 
 Both contexts are on the thread's linked list simultaneously. When an exception is created, both are transferred to the `Throwable` and matched against their respective frames.
+
+## Virtual threads (Project Loom)
+
+Async and reactive workloads are exactly where observability is hardest — work hops between threads, context gets lost, and stack traces show framework internals instead of your business logic. Virtual threads make this even more interesting: a virtual thread can be unmounted from one carrier OS thread, parked, and later resumed on a completely different carrier.
+
+Decorating contexts handle this naturally because of where they're stored.
+
+### Why it works
+
+Virtual threads are full `java.lang.Thread` instances (`VirtualThread extends BaseVirtualThread extends Thread`). The `decoratingContext` field lives on the `Thread` object — the same object that `Thread.currentThread()` returns. When Java code pushes a context:
+
+```java
+Thread.currentThread().pushDecoratingContext(ctx);
+```
+
+It pushes onto the **virtual thread** object, not the carrier. The context is a regular Java object field on the heap, so it naturally follows the virtual thread across carrier migrations.
+
+When the virtual thread parks (e.g., `Thread.sleep()`, blocking I/O):
+1. The virtual thread is unmounted from its carrier
+2. The virtual thread object (with its `decoratingContext` field) stays in the heap
+3. The carrier thread's `_vthread` field is reset to the carrier's own Thread object
+
+When the virtual thread resumes (possibly on a different carrier):
+1. The new carrier's `_vthread` is set to the virtual thread object
+2. The `decoratingContext` field is still there — it was never touched
+
+### The `threadObj()` vs `vthread()` bug
+
+HotSpot's `JavaThread` (the C++ object representing an OS thread) has two handles:
+
+```cpp
+OopHandle _threadObj;  // The platform/carrier Thread object — fixed for the OS thread's lifetime
+OopHandle _vthread;    // What Thread.currentThread() returns:
+                       // the mounted virtual thread, or the platform thread if none
+```
+
+The original ownership transfer in `fill_in_stack_trace` used `threadObj()`:
+
+```cpp
+// BUG: reads from the carrier thread, but Java code pushed onto the virtual thread
+oop java_thread = current->threadObj();
+oop ctx = java_lang_Thread::decoratingContext(java_thread);  // always null for vthreads!
+```
+
+This reads the **carrier's** `decoratingContext`, which is empty — the context was pushed onto the virtual thread object. The fix is one line:
+
+```cpp
+// FIXED: reads from the virtual thread if mounted, else platform thread
+oop java_thread = current->vthread();
+```
+
+`vthread()` returns whichever thread `Thread.currentThread()` would return in Java — the virtual thread if one is mounted, otherwise the platform thread. For platform threads, `vthread()` and `threadObj()` return the same object, so there's no behavior change for existing code.
+
+The same fix was applied to `threadService.cpp` for safepoint-based thread dumps.
+
+### Context isolation
+
+Each virtual thread has its own `decoratingContext` linked list. Contexts pushed on a virtual thread do not appear on the carrier, and vice versa. This matches the semantics of `Thread.currentThread()` — a virtual thread is a distinct thread of execution.
+
+```java
+// On carrier thread
+Thread.currentThread().pushDecoratingContext(carrierCtx);
+
+Thread.ofVirtual().start(() -> {
+    // Thread.currentThread() returns the virtual thread here
+    // getDecoratingContext() returns null — carrier's context is not visible
+    assert Thread.currentThread().getDecoratingContext() == null;
+});
+```
+
+### Context survival across yield points
+
+When a virtual thread calls `Thread.sleep()`, performs blocking I/O, or hits any other yield point, it unmounts from its carrier. The decorating context survives because it's stored on the virtual thread's `Thread` object in the heap, not on any carrier-specific structure.
+
+The `/debug/vthread-dump` endpoint demonstrates this:
+
+```java
+Thread.ofVirtual().name("order-processor").start(() -> {
+    Thread.currentThread().pushDecoratingContext(
+            new StackTraceDecoratingContext(method, metadata));
+
+    Thread.sleep(10);  // unmount → remount (possibly different carrier)
+
+    processOnVirtualThread();  // throws — context is still here
+});
+```
+
+### Structured concurrency
+
+With `StructuredTaskScope`, each forked task runs on a new virtual thread. Child virtual threads do **not** inherit the parent's decorating context — this is correct because the child has its own call stack, and the parent's method-targeted contexts wouldn't match any frames on the child's stack.
+
+Trace ID propagation (ensuring child spans share the parent's trace ID) is a separate concern handled by the framework layer (e.g., OTEL's `Context` propagation), not by the decorating context mechanism.
+
+### Why this matters more for virtual threads than platform threads
+
+With platform threads, you typically have a 1:1 relationship between a thread and a request. Context propagation is straightforward — a `ThreadLocal` works fine.
+
+With virtual threads, applications create millions of concurrent threads. The observability challenge is:
+- Thread names are less meaningful (you might have thousands of `VirtualThread[#12345]`)
+- Thread dumps show many more threads
+- Carrier thread dumps don't show virtual thread stacks by default
+
+Decorating contexts solve this by putting request-scoped metadata (trace ID, operation, service) directly on the stack frames. A thread dump of virtual threads becomes immediately actionable — every frame tells you which request it's serving and where it is in the trace.
+
+## The fan-out scenario: where OTEL breaks today
+
+The `/debug/vthread-fanout` endpoint demonstrates the scenario that's impossible with OTEL's current architecture. It fans out order enrichment across 3 virtual threads — each validating a different item — sharing a parent trace ID but with their own spans.
+
+### What OTEL can't do
+
+OTEL stores context (trace ID, span, baggage) in a `ThreadLocal`. When you create a new virtual thread, it gets an **empty** `ThreadLocal` — no trace, no span, no correlation to the parent request.
+
+This is a known, acknowledged limitation:
+
+- **`Thread.ofVirtual().start()`** does not propagate OTEL context. [Issue #11950](https://github.com/open-telemetry/opentelemetry-java-instrumentation/issues/11950) was filed against the OTEL Java agent and **closed as "not planned"** with a "contribution welcome" label.
+- **`StructuredTaskScope.fork()`** has zero OTEL integration. No instrumentation exists.
+- **`ScopedValue`** (proposed as a ThreadLocal replacement) is [architecturally incompatible](https://github.com/open-telemetry/opentelemetry-java/discussions/6584) with OTEL's unstructured context model — OTEL needs to attach/detach context at arbitrary points, but ScopedValue requires lexical scoping.
+
+The OTEL agent does instrument some `Executor` implementations by wrapping `Runnable`/`Callable` with `Context.current().wrap(...)`. But this only works for executor types the agent recognizes. Direct virtual thread creation (`Thread.ofVirtual()`, `Thread.startVirtualThread()`) is not covered, and StructuredTaskScope is not covered.
+
+### What the fan-out looks like with decorating contexts
+
+```java
+try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    for (String item : items) {
+        executor.submit(() -> {
+            Map<String, String> metadata = new LinkedHashMap<>();
+            metadata.put("trace", traceId);    // parent's trace ID
+            metadata.put("span", randomHex(8)); // this task's span
+            metadata.put("item", item);         // what we're processing
+            metadata.put("thread", Thread.currentThread().getName());
+
+            // Push onto THIS virtual thread — no propagation needed
+            Thread.currentThread().pushDecoratingContext(
+                    new StackTraceDecoratingContext(ENRICH_ITEM_METHOD, metadata));
+
+            Thread.sleep(5);  // yield — may migrate carriers
+            enrichItem(item); // may throw
+        });
+    }
+}
+```
+
+When the fraud check throws on the `SKU-FRAUD` virtual thread, the exception's stack trace shows:
+
+```
+java.lang.IllegalStateException: Fraud score 0.95 exceeds threshold 0.80 for SKU-FRAUD
+    at com.example.orders.DebugController.runFraudCheck(DebugController.java:...)
+    at com.example.orders.DebugController.enrichItem(DebugController.java:...)
+        [trace=a1b2c3... span=f7e8d9... op=enrichItem item=SKU-FRAUD thread=...]
+    ...
+```
+
+The decorated frame tells you:
+- **Which trace** this belongs to (same as the parent HTTP request)
+- **Which span** (unique to this virtual thread's work)
+- **Which item** triggered the failure
+- **Which virtual thread** ran it
+
+With OTEL, you'd see the same `IllegalStateException` but with zero context — no trace ID, no span, no item, no correlation to the HTTP request. You'd have to manually add logging, hope the log lines are in the right order, and grep across multiple log files to reconstruct what happened.
+
+### Why the manual workarounds don't scale
+
+OTEL offers manual propagation:
+
+```java
+// Manual: capture context before forking
+Context parentCtx = Context.current();
+Thread.ofVirtual().start(parentCtx.wrap(() -> {
+    // Now this thread sees the parent span
+    doWork();
+}));
+```
+
+Problems:
+1. **Every fork point needs wrapping.** Miss one and you get a disconnected trace.
+2. **Libraries do the forking.** If a library creates virtual threads internally (HTTP client, database driver, messaging library), you can't wrap their internal runnables.
+3. **Fan-out creates N children.** Each child needs a NEW child span (not the parent span), but `Context.current().wrap()` only copies the parent — it doesn't create new spans.
+4. **Composition breaks.** If your code calls a library that forks virtual threads, and that library calls another library that also forks, the propagation chain breaks at the first library that doesn't wrap.
+
+With decorating contexts, each virtual thread independently pushes metadata onto its own `Thread` object. No propagation chain, no wrapping, no dependency on library internals.
