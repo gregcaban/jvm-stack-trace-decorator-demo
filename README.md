@@ -2,6 +2,13 @@
 
 A Spring Boot application demonstrating a custom OpenJDK feature that annotates individual JVM stack frames with rich, per-frame metadata — trace IDs, span IDs, operation names, and arbitrary key-value properties. This is what observability tools like OpenTelemetry could do natively if the JVM supported decorating contexts on stack traces.
 
+This repo is the companion demo for the blog series [Decorating JVM Stack Traces for Fun and Profit](https://gregcaban.github.io/blog/jvm-stack-decorator). It requires a [custom OpenJDK fork](https://github.com/gregcaban/jdk) with the stack trace decorating context feature.
+
+| Branch | Blog Post |
+|--------|-----------|
+| [`feature/simplest-decorator`](https://github.com/gregcaban/jvm-stack-trace-decorator-demo/tree/feature/simplest-decorator) | [Part 2 — The Simplest Decorator](https://gregcaban.github.io/blog/jvm-stack-decorator-part-2) |
+| [`feature/otel-decorator`](https://github.com/gregcaban/jvm-stack-trace-decorator-demo/tree/feature/otel-decorator) | [Part 3 — OTel-like Annotation](https://gregcaban.github.io/blog/jvm-stack-decorator-part-3) |
+
 ## What it looks like
 
 Imagine you could annotate your web service handler method like this 
