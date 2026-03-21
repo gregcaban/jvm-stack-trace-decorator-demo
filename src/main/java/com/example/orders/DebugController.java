@@ -115,8 +115,12 @@ public class DebugController {
     /**
      * Fans out order enrichment across virtual threads — one per item.
      * Each virtual thread gets its own span (sharing the parent trace ID).
-     * SKU-FRAUD triggers a fraud check failure, producing a decorated
-     * stack trace that shows trace, span, item, and virtual thread name.
+     * SKU-FRAUD triggers a fraud check failure whose exception propagates
+     * back to this (main) thread via Future.get() / ExecutionException.
+     *
+     * The key point: the decorating context was captured with the backtrace
+     * at throw-time on the virtual thread, so the stack trace is still
+     * fully decorated even though we print it here on a different thread.
      *
      * With OTEL's current ThreadLocal approach, the child virtual threads
      * would have EMPTY context — no trace ID, no span, no correlation
@@ -130,9 +134,9 @@ public class DebugController {
 
         try (var executor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("enrichment-", 0).factory())) {
-            var futures = new ArrayList<Future<?>>();
+            var futures = new LinkedHashMap<String, Future<?>>();
             for (String item : items) {
-                futures.add(executor.submit(() -> {
+                futures.put(item, executor.submit(() -> {
                     Map<String, String> metadata = new LinkedHashMap<>();
                     metadata.put("trace", traceId);
                     metadata.put("span", DecoratingContextFilter.randomHex(8));
@@ -146,16 +150,23 @@ public class DebugController {
                     // Yield point — virtual thread may migrate to a different carrier
                     Thread.sleep(5);
 
-                    try {
-                        enrichItem(item);
-                        results.put(item, "OK");
-                    } catch (Exception e) {
-                        results.put(item, stackTraceToString(e));
-                    }
-                    return null;
+                    enrichItem(item);
+                    return item;
                 }));
             }
-            for (var f : futures) f.get();
+            for (var entry : futures.entrySet()) {
+                try {
+                    entry.getValue().get();
+                    results.put(entry.getKey(), "OK");
+                } catch (ExecutionException e) {
+                    // The exception was thrown on a virtual thread, but we catch
+                    // it here on the main thread.  The decorating context was
+                    // captured with the backtrace at throw-time, so the stack
+                    // trace is still decorated — that's the whole point.
+                    Throwable cause = e.getCause();
+                    results.put(entry.getKey(), stackTraceToString((Exception) cause));
+                }
+            }
         }
 
         StringBuilder sb = new StringBuilder();
